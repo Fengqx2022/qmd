@@ -368,9 +368,19 @@ export async function pullModels(
  */
 export interface LLM {
   /**
+   * Name of the embedding model being used
+   */
+  readonly embedModelName: string;
+
+  /**
    * Get embeddings for text
    */
   embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null>;
+
+  /**
+   * Get embeddings for multiple texts in batch
+   */
+  embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]>;
 
   /**
    * Generate text completion
@@ -398,6 +408,27 @@ export interface LLM {
    * Dispose of resources
    */
   dispose(): Promise<void>;
+
+  /**
+   * Tokenize text into tokens (local models only)
+   */
+  tokenize(text: string): Promise<readonly number[]>;
+
+  /**
+   * Detokenize tokens into text (local models only)
+   */
+  detokenize(tokens: readonly number[]): Promise<string>;
+
+  /**
+   * Get device info (local models only)
+   */
+  getDeviceInfo(options?: { allowBuild?: boolean }): Promise<{
+    gpu: string | false;
+    gpuOffloading: boolean;
+    gpuDevices: string[];
+    vram?: { total: number; used: number; free: number; };
+    cpuCores: number;
+  }>;
 }
 
 // =============================================================================
@@ -1394,11 +1425,11 @@ export class LlamaCpp implements LLM {
  * Coordinates with LlamaCpp idle timeout to prevent disposal during active sessions.
  */
 class LLMSessionManager {
-  private llm: LlamaCpp;
+  private llm: LLM;
   private _activeSessionCount = 0;
   private _inFlightOperations = 0;
 
-  constructor(llm: LlamaCpp) {
+  constructor(llm: LLM) {
     this.llm = llm;
   }
 
@@ -1434,7 +1465,7 @@ class LLMSessionManager {
     this._inFlightOperations = Math.max(0, this._inFlightOperations - 1);
   }
 
-  getLlamaCpp(): LlamaCpp {
+  getLlamaCpp(): LLM {
     return this.llm;
   }
 }
@@ -1603,22 +1634,38 @@ export async function withLLMSession<T>(
 }
 
 /**
- * Execute a function with a scoped LLM session using a specific LlamaCpp instance.
- * Unlike withLLMSession, this does not use the global singleton.
+ * Execute a function with a scoped LLM session using a specific LLM instance.
+ * Works with both LlamaCpp (stateful) and CloudLLM (stateless) implementations.
  */
 export async function withLLMSessionForLlm<T>(
-  llm: LlamaCpp,
+  llm: LLM,
   fn: (session: ILLMSession) => Promise<T>,
   options?: LLMSessionOptions
 ): Promise<T> {
-  const manager = new LLMSessionManager(llm);
-  const session = new LLMSession(manager, options);
-
-  try {
-    return await fn(session);
-  } finally {
-    session.release();
+  // Check if it's a LlamaCpp instance (has createSession with manager support)
+  if (llm instanceof LlamaCpp) {
+    const manager = new LLMSessionManager(llm);
+    const session = new LLMSession(manager, options);
+    try {
+      return await fn(session);
+    } finally {
+      session.release();
+    }
   }
+  
+  // For CloudLLM or HybridLLM, use simple session wrapper
+  if ('createSession' in llm && typeof llm.createSession === 'function') {
+    const session = (llm as any).createSession();
+    try {
+      return await fn(session);
+    } finally {
+      if ('release' in session && typeof session.release === 'function') {
+        session.release();
+      }
+    }
+  }
+  
+  throw new Error('LLM instance does not support session creation');
 }
 
 /**
@@ -1634,12 +1681,12 @@ export function canUnloadLLM(): boolean {
 // Singleton for default LlamaCpp instance
 // =============================================================================
 
-let defaultLlamaCpp: LlamaCpp | null = null;
+let defaultLlamaCpp: LLM | null = null;
 
 /**
  * Get the default LlamaCpp instance (creates one if needed)
  */
-export function getDefaultLlamaCpp(): LlamaCpp {
+export function getDefaultLlamaCpp(): LLM {
   if (!defaultLlamaCpp) {
     defaultLlamaCpp = new LlamaCpp();
   }
@@ -1649,7 +1696,7 @@ export function getDefaultLlamaCpp(): LlamaCpp {
 /**
  * Set a custom default LlamaCpp instance (useful for testing)
  */
-export function setDefaultLlamaCpp(llm: LlamaCpp | null): void {
+export function setDefaultLlamaCpp(llm: LLM | null): void {
   defaultLlamaCpp = llm;
 }
 
@@ -1662,4 +1709,535 @@ export async function disposeDefaultLlamaCpp(): Promise<void> {
     await defaultLlamaCpp.dispose();
     defaultLlamaCpp = null;
   }
+}
+
+// =============================================================================
+// Cloud LLM Implementation (OpenAI-compatible APIs)
+// =============================================================================
+
+/**
+ * Configuration for a single cloud provider
+ */
+export type CloudProviderEndpoint = {
+  /** API base URL (e.g., https://api.siliconflow.cn/v1) */
+  baseUrl: string;
+  /** API key (supports ${ENV_VAR} expansion) */
+  apiKey: string;
+  /** Model name */
+  model: string;
+};
+
+/**
+ * Cloud LLM configuration - each function can use a different provider
+ */
+export type CloudProviderConfig = {
+  embed?: CloudProviderEndpoint;
+  rerank?: CloudProviderEndpoint;
+  generate?: CloudProviderEndpoint;
+};
+
+/**
+ * Preset provider configurations
+ */
+export const CLOUD_PRESETS: Record<string, { baseUrl: string; defaultEmbedModel?: string; defaultRerankModel?: string; defaultGenerateModel?: string }> = {
+  siliconflow: {
+    baseUrl: 'https://api.siliconflow.cn/v1',
+    defaultEmbedModel: 'BAAI/bge-m3',
+    defaultRerankModel: 'BAAI/bge-reranker-v2-m3',
+  },
+  openai: {
+    baseUrl: 'https://api.openai.com/v1',
+    defaultEmbedModel: 'text-embedding-3-small',
+    defaultGenerateModel: 'gpt-4o-mini',
+  },
+  openrouter: {
+    baseUrl: 'https://openrouter.ai/api/v1',
+  },
+};
+
+/**
+ * Expand environment variables in a string.
+ * Supports ${VAR_NAME} format.
+ */
+export function expandEnvVars(str: string): string {
+  return str.replace(/\$\{(\w+)\}/g, (_, key) => process.env[key] || '');
+}
+
+/**
+ * Cloud LLM implementation using OpenAI-compatible APIs.
+ * Supports embedding, reranking, and text generation via cloud APIs.
+ */
+export class CloudLLM implements LLM {
+  private config: CloudProviderConfig;
+
+  constructor(config: CloudProviderConfig) {
+    // Expand environment variables in API keys
+    this.config = {
+      embed: config.embed ? {
+        ...config.embed,
+        apiKey: expandEnvVars(config.embed.apiKey),
+      } : undefined,
+      rerank: config.rerank ? {
+        ...config.rerank,
+        apiKey: expandEnvVars(config.rerank.apiKey),
+      } : undefined,
+      generate: config.generate ? {
+        ...config.generate,
+        apiKey: expandEnvVars(config.generate.apiKey),
+      } : undefined,
+    };
+  }
+
+  get embedModelName(): string {
+    return this.config.embed?.model || 'unknown';
+  }
+
+  async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
+    const cfg = this.config.embed;
+    if (!cfg) {
+      throw new Error('Cloud embed not configured. Set providers.embed in qmd.yml');
+    }
+
+    // Ignore options.model if it looks like a local model path (use cloud config instead)
+    const model = options?.model && !options.model.includes('/') && !options.model.includes('\\') && !options.model.startsWith('hf:')
+      ? options.model
+      : cfg.model;
+
+    const url = `${cfg.baseUrl}/embeddings`;
+    const body = JSON.stringify({
+      model,
+      input: text,
+      encoding_format: 'float',
+    });
+    
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${cfg.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body,
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Cloud embed API error (${response.status}): ${errorText}`);
+    }
+
+    const data = await response.json() as { data: Array<{ embedding: number[] }> };
+    return {
+      embedding: data.data[0]?.embedding ?? [],
+      model: cfg.model,
+    };
+  }
+
+  async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
+    const cfg = this.config.embed;
+    if (!cfg) {
+      throw new Error('Cloud embed not configured. Set providers.embed in qmd.yml');
+    }
+
+    // Ignore options.model if it looks like a local model path (use cloud config instead)
+    const model = options?.model && !options.model.includes('/') && !options.model.includes('\\') && !options.model.startsWith('hf:')
+      ? options.model
+      : cfg.model;
+
+    const response = await fetch(`${cfg.baseUrl}/embeddings`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${cfg.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        input: texts,
+        encoding_format: 'float',
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Cloud embed API error (${response.status}): ${errorText}`);
+    }
+
+    const data = await response.json() as { data: Array<{ embedding: number[] }> };
+    return data.data.map((item) => ({
+      embedding: item?.embedding ?? [],
+      model: cfg.model,
+    }));
+  }
+
+  async rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult> {
+    const cfg = this.config.rerank;
+    if (!cfg) {
+      throw new Error('Cloud rerank not configured. Set providers.rerank in qmd.yml');
+    }
+
+    // Ignore options.model if it looks like a local model path (use cloud config instead)
+    const model = options?.model && !options.model.includes('/') && !options.model.includes('\\') && !options.model.startsWith('hf:')
+      ? options.model
+      : cfg.model;
+
+    const response = await fetch(`${cfg.baseUrl}/rerank`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${cfg.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        query,
+        documents: documents.map(d => d.text),
+        return_documents: false,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Cloud rerank API error (${response.status}): ${errorText}`);
+    }
+
+    const data = await response.json() as { results: Array<{ index: number; relevance_score: number }> };
+    return {
+      results: data.results.map((r, i) => ({
+        file: documents[r.index ?? i]?.file ?? '',
+        score: r.relevance_score,
+        index: r.index ?? i,
+      })),
+      model: cfg.model,
+    };
+  }
+
+  async generate(prompt: string, options?: GenerateOptions): Promise<GenerateResult | null> {
+    const cfg = this.config.generate;
+    if (!cfg) {
+      throw new Error('Cloud generate not configured. Set providers.generate in qmd.yml');
+    }
+
+    // Ignore options.model if it looks like a local model path (use cloud config instead)
+    const model = options?.model && !options.model.includes('/') && !options.model.includes('\\') && !options.model.startsWith('hf:')
+      ? options.model
+      : cfg.model;
+
+    const response = await fetch(`${cfg.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${cfg.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        max_tokens: options?.maxTokens ?? 512,
+        temperature: options?.temperature ?? 0.7,
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Cloud generate API error (${response.status}): ${errorText}`);
+    }
+
+    const data = await response.json() as { choices: Array<{ message: { content: string } }> };
+    return {
+      text: data.choices[0]?.message?.content ?? '',
+      model: cfg.model,
+      done: true,
+    };
+  }
+
+  async modelExists(model: string): Promise<ModelInfo> {
+    // Cloud models are assumed to exist (we could add a validation call)
+    return { name: model, exists: true };
+  }
+
+  async expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]> {
+    // Use generate() to expand the query
+    const contextHint = options?.context ? `Context: ${options.context}\n\n` : '';
+    const prompt = `${contextHint}Expand the following search query into 3 different query variations for semantic search. Each variation should help find relevant documents. Output one query per line, no numbering.
+
+Original query: ${query}
+
+Expanded queries:`;
+
+    const result = await this.generate(prompt, { maxTokens: 256, temperature: 0.7 });
+    if (!result) {
+      return [{ type: 'vec', text: query }];
+    }
+
+    const lines = result.text.trim().split('\n').filter(Boolean).map(l => l.trim());
+    const queries: Queryable[] = lines.map(line => ({ type: 'vec' as const, text: line }));
+    
+    // Include original query if requested
+    if (options?.includeLexical) {
+      queries.unshift({ type: 'lex', text: query });
+    }
+    
+    return queries.length > 0 ? queries : [{ type: 'vec', text: query }];
+  }
+
+  /**
+   * Create a session wrapper for this CloudLLM.
+   * Cloud APIs are stateless, but this provides a compatible interface with LlamaCpp.
+   */
+  createSession(): CloudLLMSession {
+    return new CloudLLMSession(this);
+  }
+
+  // Cloud APIs don't support tokenization - return character-based estimate
+  // This is used for text truncation, but cloud APIs handle this automatically
+  async tokenize(text: string): Promise<readonly number[]> {
+    // Rough estimate: ~4 characters per token for most models
+    // Return an array of dummy token IDs (just for length estimation)
+    const estimatedTokens = Math.ceil(text.length / 4);
+    return Array.from({ length: estimatedTokens }, (_, i) => i);
+  }
+
+  async detokenize(tokens: readonly number[]): Promise<string> {
+    // Not used by cloud APIs - they return text directly
+    throw new Error('Detokenization not supported for cloud LLMs.');
+  }
+
+  async getDeviceInfo(): Promise<{
+    gpu: string | false;
+    gpuOffloading: boolean;
+    gpuDevices: string[];
+    vram?: { total: number; used: number; free: number; };
+    cpuCores: number;
+  }> {
+    // Cloud APIs run on remote servers, no local device info
+    return {
+      gpu: false,
+      gpuOffloading: false,
+      gpuDevices: [],
+      cpuCores: 0,
+    };
+  }
+
+  async dispose(): Promise<void> {
+    // No resources to dispose for cloud APIs
+  }
+}
+
+/**
+ * CloudLLM Session - a stateless wrapper that implements ILLMSession.
+ * Provides compatibility with code that expects session-based LLM usage.
+ */
+class CloudLLMSession implements ILLMSession {
+  private llm: CloudLLM;
+  private aborted = false;
+  private abortController = new AbortController();
+
+  constructor(llm: CloudLLM) {
+    this.llm = llm;
+  }
+
+  get isValid(): boolean {
+    return !this.aborted;
+  }
+
+  get signal(): AbortSignal {
+    return this.abortController.signal;
+  }
+
+  async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
+    if (this.aborted) throw new Error('Session has been aborted');
+    return await this.llm.embed(text, options);
+  }
+
+  async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
+    if (this.aborted) throw new Error('Session has been aborted');
+    return await this.llm.embedBatch(texts, options);
+  }
+
+  async expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]> {
+    if (this.aborted) throw new Error('Session has been aborted');
+    return await this.llm.expandQuery(query, options);
+  }
+
+  async rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult> {
+    if (this.aborted) throw new Error('Session has been aborted');
+    return await this.llm.rerank(query, documents, options);
+  }
+
+  release(): void {
+    this.aborted = true;
+    this.abortController.abort();
+  }
+}
+
+// =============================================================================
+// Hybrid LLM Implementation (mix local and cloud)
+// =============================================================================
+
+/**
+ * Hybrid LLM configuration - each function can use local or cloud
+ */
+export type HybridLLMConfig = {
+  embed?: { type: 'local' | 'cloud'; impl: LLM };
+  rerank?: { type: 'local' | 'cloud'; impl: LLM };
+  generate?: { type: 'local' | 'cloud'; impl: LLM };
+};
+
+/**
+ * Hybrid LLM that can mix local (LlamaCpp) and cloud (CloudLLM) providers.
+ * Each function (embed, rerank, generate) can use a different provider.
+ */
+export class HybridLLM implements LLM {
+  private embedder: LLM;
+  private reranker: LLM;
+  private generator: LLM;
+
+  constructor(config: HybridLLMConfig) {
+    // Default to local if not specified
+    this.embedder = config.embed?.impl ?? new LlamaCpp();
+    this.reranker = config.rerank?.impl ?? new LlamaCpp();
+    this.generator = config.generate?.impl ?? new LlamaCpp();
+  }
+
+  get embedModelName(): string {
+    return this.embedder.embedModelName;
+  }
+
+  async embed(text: string, options?: EmbedOptions): Promise<EmbeddingResult | null> {
+    return this.embedder.embed(text, options);
+  }
+
+  async embedBatch(texts: string[], options?: EmbedOptions): Promise<(EmbeddingResult | null)[]> {
+    return this.embedder.embedBatch(texts, options);
+  }
+
+  async generate(prompt: string, options?: GenerateOptions): Promise<GenerateResult | null> {
+    return this.generator.generate(prompt, options);
+  }
+
+  async modelExists(model: string): Promise<ModelInfo> {
+    return this.embedder.modelExists(model);
+  }
+
+  async expandQuery(query: string, options?: { context?: string; includeLexical?: boolean }): Promise<Queryable[]> {
+    return this.generator.expandQuery(query, options);
+  }
+
+  async rerank(query: string, documents: RerankDocument[], options?: RerankOptions): Promise<RerankResult> {
+    return this.reranker.rerank(query, documents, options);
+  }
+
+  // Tokenization methods delegate to embedder (typically local model)
+  async tokenize(text: string): Promise<readonly number[]> {
+    return this.embedder.tokenize(text);
+  }
+
+  async detokenize(tokens: readonly number[]): Promise<string> {
+    return this.embedder.detokenize(tokens);
+  }
+
+  async getDeviceInfo(options?: { allowBuild?: boolean }): Promise<{
+    gpu: string | false;
+    gpuOffloading: boolean;
+    gpuDevices: string[];
+    vram?: { total: number; used: number; free: number; };
+    cpuCores: number;
+  }> {
+    return this.embedder.getDeviceInfo(options);
+  }
+
+  async dispose(): Promise<void> {
+    await Promise.all([
+      this.embedder.dispose(),
+      this.reranker.dispose(),
+      this.generator.dispose(),
+    ]);
+  }
+}
+
+// =============================================================================
+// LLM Factory Helper
+// =============================================================================
+
+export type ProviderConfig = {
+  type?: 'local' | 'cloud';
+  preset?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+};
+
+export type ProvidersConfig = {
+  embed?: ProviderConfig;
+  rerank?: ProviderConfig;
+  generate?: ProviderConfig;
+};
+
+/**
+ * Build an LLM instance from provider configuration.
+ * Returns CloudLLM for all-cloud, HybridLLM for mixed, or LlamaCpp for all-local.
+ */
+export function buildLLM(providers?: ProvidersConfig, llamaCppConfig?: LlamaCppConfig): LLM {
+  if (!providers) {
+    // Default: all local
+    return new LlamaCpp(llamaCppConfig);
+  }
+
+  const { embed, rerank, generate } = providers;
+
+  // Helper to build a CloudLLM endpoint config
+  const buildEndpoint = (cfg?: ProviderConfig): CloudProviderEndpoint | undefined => {
+    if (!cfg || cfg.type !== 'cloud') return undefined;
+    
+    const preset = cfg.preset ? CLOUD_PRESETS[cfg.preset] : undefined;
+    const baseUrl = cfg.baseUrl || preset?.baseUrl;
+    
+    if (!baseUrl || !cfg.apiKey) {
+      throw new Error(`Cloud provider requires baseUrl and apiKey. Preset: ${cfg.preset}`);
+    }
+    
+    return {
+      baseUrl,
+      apiKey: cfg.apiKey,
+      model: cfg.model || (preset?.defaultEmbedModel) || 'unknown',
+    };
+  };
+
+  // Check if all are cloud
+  const allCloud = embed?.type === 'cloud' && rerank?.type === 'cloud' && generate?.type === 'cloud';
+
+  if (allCloud) {
+    return new CloudLLM({
+      embed: buildEndpoint(embed),
+      rerank: buildEndpoint(rerank),
+      generate: buildEndpoint(generate),
+    });
+  }
+
+  // Check if all are local (or not specified)
+  const allLocal = (embed?.type ?? 'local') === 'local' && 
+                   (rerank?.type ?? 'local') === 'local' && 
+                   (generate?.type ?? 'local') === 'local';
+
+  if (allLocal) {
+    return new LlamaCpp(llamaCppConfig);
+  }
+
+  // Mixed mode: build HybridLLM
+  const localLlm = new LlamaCpp(llamaCppConfig);
+  const cloudConfig: CloudProviderConfig = {};
+  
+  if (embed?.type === 'cloud') {
+    cloudConfig.embed = buildEndpoint(embed);
+  }
+  if (rerank?.type === 'cloud') {
+    cloudConfig.rerank = buildEndpoint(rerank);
+  }
+  if (generate?.type === 'cloud') {
+    cloudConfig.generate = buildEndpoint(generate);
+  }
+  
+  const cloudLlm = new CloudLLM(cloudConfig);
+
+  return new HybridLLM({
+    embed: { type: embed?.type ?? 'local', impl: embed?.type === 'cloud' ? cloudLlm : localLlm },
+    rerank: { type: rerank?.type ?? 'local', impl: rerank?.type === 'cloud' ? cloudLlm : localLlm },
+    generate: { type: generate?.type ?? 'local', impl: generate?.type === 'cloud' ? cloudLlm : localLlm },
+  });
 }

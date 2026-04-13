@@ -66,6 +66,8 @@ import {
 } from "./store.js";
 import {
   LlamaCpp,
+  buildLLM,
+  type LLM,
 } from "./llm.js";
 import {
   setConfigSource,
@@ -80,6 +82,8 @@ import {
   type CollectionConfig,
   type NamedCollection,
   type ContextMap,
+  type ProviderConfig,
+  type ProvidersConfig,
 } from "./collections.js";
 
 // Re-export types for SDK consumers
@@ -104,6 +108,8 @@ export type {
   CollectionConfig,
   NamedCollection,
   ContextMap,
+  ProviderConfig,
+  ProvidersConfig,
 };
 
 // Re-export the internal Store type for advanced consumers
@@ -365,9 +371,11 @@ export async function createStore(options: StoreOptions): Promise<QMDStore> {
   }
   // else: DB-only mode — no external config, use existing store_collections
 
-  // Create a per-store LlamaCpp instance — lazy-loads models on first use,
-  // auto-unloads after 5 min inactivity to free VRAM.
-  const llm = new LlamaCpp({
+  // Create LLM instance based on providers config
+  // - If providers configured with type: 'cloud', uses CloudLLM (no local GPU needed)
+  // - If providers mixed local/cloud, uses HybridLLM
+  // - If no providers or all local, uses LlamaCpp (default, local GGUF models)
+  const llm = buildLLM(config?.providers, {
     embedModel: config?.models?.embed,
     generateModel: config?.models?.generate,
     rerankModel: config?.models?.rerank,

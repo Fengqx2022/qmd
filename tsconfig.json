@@ -20,6 +20,11 @@
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true,
 
+    // Additional flags for compatibility
+    "esModuleInterop": true,
+    "downlevelIteration": true,
+    "allowSyntheticDefaultImports": true,
+
     // Some stricter flags (disabled by default)
     "noUnusedLocals": false,
     "noUnusedParameters": false,

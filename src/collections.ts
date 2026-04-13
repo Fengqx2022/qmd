@@ -43,6 +43,26 @@ export interface ModelsConfig {
 }
 
 /**
+ * Cloud provider configuration for a single function (embed/rerank/generate)
+ */
+export interface ProviderConfig {
+  type?: 'local' | 'cloud';       // 'local' (default) or 'cloud'
+  preset?: string;                 // e.g., 'siliconflow', 'openai', 'openrouter'
+  baseUrl?: string;                // API endpoint (optional if preset is set)
+  apiKey?: string;                 // API key (supports ${ENV_VAR} expansion)
+  model?: string;                  // Model name
+}
+
+/**
+ * Providers configuration for cloud LLM support
+ */
+export interface ProvidersConfig {
+  embed?: ProviderConfig;
+  rerank?: ProviderConfig;
+  generate?: ProviderConfig;
+}
+
+/**
  * The complete configuration file structure
  */
 export interface CollectionConfig {
@@ -50,7 +70,8 @@ export interface CollectionConfig {
   editor_uri?: string;                        // Editor URI template for terminal hyperlinks
   editor_uri_template?: string;               // Alias for editor_uri
   collections: Record<string, Collection>;    // Collection name -> config
-  models?: ModelsConfig;
+  models?: ModelsConfig;                      // Local model paths (deprecated, use providers)
+  providers?: ProvidersConfig;                // Cloud/local provider configuration
 }
 
 /**
