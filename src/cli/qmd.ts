@@ -467,10 +467,37 @@ async function showStatus(): Promise<void> {
       const match = uri.match(/^hf:([^/]+\/[^/]+)\//);
       return match ? `https://huggingface.co/${match[1]}` : uri;
     };
+
+    // Check for cloud provider configuration
+    let cloudModels: { embed?: string; rerank?: string; generate?: string } = {};
+    try {
+      const config = loadConfig();
+      if (config.providers) {
+        const p = config.providers;
+        cloudModels = {
+          embed: p.embed?.type === 'cloud' ? (p.embed.model || p.embed.preset || 'cloud') : undefined,
+          rerank: p.rerank?.type === 'cloud' ? (p.rerank.model || p.rerank.preset || 'cloud') : undefined,
+          generate: p.generate?.type === 'cloud' ? (p.generate.model || p.generate.preset || 'cloud') : undefined,
+        };
+      }
+    } catch {}
+
     console.log(`\n${c.bold}Models${c.reset}`);
-    console.log(`  Embedding:   ${hfLink(DEFAULT_EMBED_MODEL_URI)}`);
-    console.log(`  Reranking:   ${hfLink(DEFAULT_RERANK_MODEL_URI)}`);
-    console.log(`  Generation:  ${hfLink(DEFAULT_GENERATE_MODEL_URI)}`);
+    if (cloudModels.embed) {
+      console.log(`  Embedding:   ${c.cyan}${cloudModels.embed}${c.reset} (cloud)`);
+    } else {
+      console.log(`  Embedding:   ${hfLink(DEFAULT_EMBED_MODEL_URI)}`);
+    }
+    if (cloudModels.rerank) {
+      console.log(`  Reranking:   ${c.cyan}${cloudModels.rerank}${c.reset} (cloud)`);
+    } else {
+      console.log(`  Reranking:   ${hfLink(DEFAULT_RERANK_MODEL_URI)}`);
+    }
+    if (cloudModels.generate) {
+      console.log(`  Generation:  ${c.cyan}${cloudModels.generate}${c.reset} (cloud)`);
+    } else {
+      console.log(`  Generation:  ${hfLink(DEFAULT_GENERATE_MODEL_URI)}`);
+    }
   }
 
   // Device / GPU info

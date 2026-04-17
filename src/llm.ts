@@ -1753,6 +1753,8 @@ export const CLOUD_PRESETS: Record<string, { baseUrl: string; defaultEmbedModel?
   openrouter: {
     baseUrl: 'https://openrouter.ai/api/v1',
   },
+  // For custom OpenAI-compatible APIs (e.g., local vLLM, Ollama, custom endpoints)
+  // Use: baseUrl + apiKey + model without preset
 };
 
 /**
