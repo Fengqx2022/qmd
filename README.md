@@ -1,5 +1,57 @@
 # QMD - Query Markup Documents
 
+> **注意：这是魔改版，支持云端 API（无需本地 GPU）**
+>
+> 原版仓库：[tobilu/qmd](https://github.com/tobilu/qmd)
+>
+> 魔改内容：支持 SiliconFlow Embedding/Rerank + 自定义 Generate API，替代本地 GGUF 模型，适合没有 GPU 或显卡性能不足的用户。
+
+## 云端 API 配置
+
+在 `~/.config/qmd/index.yml` 中配置：
+
+```yaml
+providers:
+  embed:
+    type: cloud
+    preset: siliconflow
+    apiKey: your-api-key
+    model: BAAI/bge-m3
+  rerank:
+    type: cloud
+    preset: siliconflow
+    apiKey: your-api-key
+    model: BAAI/bge-reranker-v2-m3
+  generate:
+    type: cloud
+    baseUrl: https://your-api-endpoint
+    apiKey: your-api-key
+    model: your-model
+
+collections:
+  wiki:
+    path: /path/to/your/docs
+    pattern: "**/*.md"
+```
+
+支持的预设：
+- `siliconflow` - SiliconFlow API（国内访问稳定，Embed/Rerank 免费）
+- `openai` - OpenAI API
+- `openrouter` - OpenRouter API
+
+运行 `qmd status` 查看配置是否生效，云端模型会显示 `(cloud)` 标记：
+
+```
+Models
+  Embedding:   BAAI/bge-m3 (cloud)
+  Reranking:   BAAI/bge-reranker-v2-m3 (cloud)
+  Generation:  your-model (cloud)
+```
+
+---
+
+## 原版说明
+
 An on-device search engine for everything you need to remember. Index your markdown notes, meeting transcripts, documentation, and knowledge bases. Search with keywords or natural language. Ideal for your agentic flows.
 
 QMD combines BM25 full-text search, vector semantic search, and LLM re-ranking—all running locally via node-llama-cpp with GGUF models.
